@@ -1,0 +1,7 @@
+data/
+one_scan*/
+embeddings/
+test_run/
+runs/
+*.zip
+*.pt
