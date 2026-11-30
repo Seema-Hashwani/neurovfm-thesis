@@ -23,6 +23,12 @@ from neurovfm.pipelines import load_encoder
 ap = argparse.ArgumentParser()
 ap.add_argument("--manifest", default="manifest.csv")
 ap.add_argument("--out", default="embeddings")
+ap.add_argument("--keep_background", action="store_true",
+                help="feed ALL patches to NeuroVFM (no background filter); same as --mask none")
+ap.add_argument("--mask", choices=["p10", "otsu", "none"], default="p10",
+                help="background mask: p10 = released NeuroVFM code (10th percentile); "
+                     "otsu = Otsu threshold + hole filling (scanner-independent head mask, as the "
+                     "paper describes for its institutional data); none = keep every patch")
 args = ap.parse_args()
 
 out = Path(args.out)
@@ -31,6 +37,35 @@ df = pd.read_csv(args.manifest)
 
 encoder, preproc = load_encoder("mlinslab/neurovfm-encoder", device="cuda")
 encoder.model.eval()
+if args.keep_background:
+    args.mask = "none"
+preproc.remove_background = args.mask != "none"
+if args.mask == "otsu":
+    import numpy as np
+    from scipy import ndimage
+    import neurovfm.data.preprocess as nvp
+
+    def otsu_head_mask(img_arr):
+        """Otsu threshold on intensities, then fill holes so dark CSF inside the head stays."""
+        v = img_arr[np.isfinite(img_arr)].ravel()
+        hist, edges = np.histogram(v, bins=256)
+        p = hist / hist.sum()
+        centers = (edges[:-1] + edges[1:]) / 2
+        w0 = np.cumsum(p); w1 = 1 - w0
+        mu0 = np.cumsum(p * centers) / np.maximum(w0, 1e-12)
+        mu_t = (p * centers).sum()
+        mu1 = (mu_t - np.cumsum(p * centers)) / np.maximum(w1, 1e-12)
+        t = centers[np.argmax(w0 * w1 * (mu0 - mu1) ** 2)]
+        mask = img_arr > t
+        mask = ndimage.binary_closing(mask, iterations=2)
+        mask = ndimage.binary_fill_holes(mask)
+        for d in range(mask.shape[0]):          # also fill per slice (open ventricles)
+            mask[d] = ndimage.binary_fill_holes(mask[d])
+        return mask
+
+    nvp.get_background_mask_mri = otsu_head_mask   # used inside prepare_for_inference
+print("background mask:", {"p10": "10th percentile (released NeuroVFM code)",
+                           "otsu": "Otsu + hole filling", "none": "OFF (all patches kept)"}[args.mask])
 
 log_path = out / "log.csv"
 log = pd.read_csv(log_path).to_dict("records") if log_path.exists() else []

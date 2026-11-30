@@ -34,7 +34,8 @@ ap.add_argument("--hidden", type=int, default=256)
 ap.add_argument("--batch", type=int, default=16)
 ap.add_argument("--epochs", type=int, default=100)
 ap.add_argument("--patience", type=int, default=15)
-ap.add_argument("--n_classes", type=int, default=3)
+ap.add_argument("--task", choices=["3class", "cn_ad"], default="3class")
+ap.add_argument("--tag", default="", help="suffix for output names, e.g. _full for embeddings_full")
 args = ap.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -90,6 +91,11 @@ def set_seed(s):
 
 df = pd.read_csv(args.manifest)
 df = df[[(Path(args.tokens) / f"{i}.pt").exists() for i in df.image_id]]
+if args.task == "cn_ad":
+    df = df[df.label.isin([0, 2])].copy()
+    df["label"] = (df.label == 2).astype(int)
+args.n_classes = int(df.label.nunique())
+name = f"abmil_{args.task}{args.tag}"
 splits = pd.read_csv(args.splits)
 cache = load_tokens(df.image_id)
 print(f"loaded tokens for {len(cache)} scans on {dev}")
@@ -128,15 +134,15 @@ for seed in args.seeds:
                 if bad >= args.patience:
                     break
         model.load_state_dict(best_state)
-        torch.save(best_state, f"runs/abmil_seed{seed}_fold{fold}.pt")
+        torch.save(best_state, f"runs/{name}_seed{seed}_fold{fold}.pt")
 
         pt, attns = predict(model, items["test"], cache)
-        torch.save(dict(zip(part["test"].image_id, attns)), f"runs/attn_seed{seed}_fold{fold}.pt")
+        torch.save(dict(zip(part["test"].image_id, attns)), f"runs/attn_{args.task}{args.tag}_seed{seed}_fold{fold}.pt")
         test_ba = balanced_accuracy_score(part["test"].label, pt.argmax(1))
         fold_scores.append(test_ba)
         print(f"seed {seed} fold {fold}: best val {best:.3f} (epoch {epoch - bad}), test {test_ba:.3f}")
         for sid, y, p in zip(part["test"].subject_id, part["test"].label, pt):
             rows.append({"subject_id": sid, "fold": fold, "label": y,
                          **{f"p{k}": p[k] for k in range(args.n_classes)}})
-    pd.DataFrame(rows).to_csv(f"preds/abmil_3class_seed{seed}.csv", index=False)
-    print(f"seed {seed}: test balanced acc {np.mean(fold_scores):.3f} ± {np.std(fold_scores):.3f}")
+    pd.DataFrame(rows).to_csv(f"preds/{name}_seed{seed}.csv", index=False)
+    print(f"{name} seed {seed}: test balanced acc {np.mean(fold_scores):.3f} ± {np.std(fold_scores):.3f}")
