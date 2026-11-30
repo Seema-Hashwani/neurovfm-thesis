@@ -8,7 +8,7 @@ One row per (subject, fold). Commit splits.csv to Git and NEVER regenerate it.
 """
 import argparse
 import pandas as pd
-from sklearn.model_selection import StratifiedGroupKFold, train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--manifest", default="manifest.csv")
@@ -21,9 +21,12 @@ args = ap.parse_args()
 df = pd.read_csv(args.manifest)
 subj = df.groupby("subject_id").label.first().reset_index()   # one label per subject
 
-sgkf = StratifiedGroupKFold(n_splits=args.k, shuffle=True, random_state=args.seed)
+# `subj` has exactly one row per subject, so splitting its rows IS a subject-level split
+# (no subject can land in two folds). Plain StratifiedKFold balances classes per fold better
+# than StratifiedGroupKFold does.
+skf = StratifiedKFold(n_splits=args.k, shuffle=True, random_state=args.seed)
 out = []
-for fold, (trval_idx, test_idx) in enumerate(sgkf.split(subj, subj.label, groups=subj.subject_id)):
+for fold, (trval_idx, test_idx) in enumerate(skf.split(subj, subj.label)):
     trval, test = subj.iloc[trval_idx], subj.iloc[test_idx]
     tr, va = train_test_split(trval, test_size=args.val_frac, stratify=trval.label,
                               random_state=args.seed + fold)
