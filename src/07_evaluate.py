@@ -23,8 +23,9 @@ Path("figures").mkdir(exist_ok=True)
 rng = np.random.default_rng(0)
 
 
-def metrics(y, P):
-    pred = P.argmax(1)
+def metrics(y, P, pred=None):
+    if pred is None:
+        pred = P.argmax(1)
     K = P.shape[1]
     out = {"bal_acc": balanced_accuracy_score(y, pred),
            "macro_f1": f1_score(y, pred, average="macro")}
@@ -46,9 +47,12 @@ for f in sys.argv[1:]:
     d = pd.read_csv(f)
     pcols = sorted([c for c in d.columns if c.startswith("p") and c[1:].isdigit()], key=lambda c: int(c[1:]))
     K = len(pcols)
-    per_fold = pd.DataFrame([metrics(g.label.values, g[pcols].values) for _, g in d.groupby("fold")])
+    has_pred = "pred" in d.columns          # v2 / ordinal files carry their own hard predictions
+    per_fold = pd.DataFrame([metrics(g.label.values, g[pcols].values, g.pred.values if has_pred else None)
+                             for _, g in d.groupby("fold")])
     y, P = d.label.values, d[pcols].values
-    boots = [balanced_accuracy_score(y[i], P[i].argmax(1))
+    hard = d.pred.values if has_pred else P.argmax(1)
+    boots = [balanced_accuracy_score(y[i], hard[i])
              for i in (rng.integers(0, len(y), len(y)) for _ in range(1000))]
     row = {"model": Path(f).stem}
     for c in per_fold.columns:
@@ -58,7 +62,7 @@ for f in sys.argv[1:]:
 
     # Figures: pooled confusion matrix + one-vs-rest ROC
     fig, ax = plt.subplots(1, 2, figsize=(10, 4.2))
-    ConfusionMatrixDisplay(confusion_matrix(y, P.argmax(1), labels=range(K)),
+    ConfusionMatrixDisplay(confusion_matrix(y, hard, labels=range(K)),
                            display_labels=NAMES[K]).plot(ax=ax[0], colorbar=False, cmap="Blues")
     ax[0].set_title("Confusion matrix (all test folds)")
     for k in range(K) if K > 2 else [1]:
