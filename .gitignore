@@ -5,3 +5,13 @@ test_run/
 runs/
 *.zip
 *.pt
+# subject-level data: never commit
+manifest*.csv
+splits*.csv
+*selected_sessions*.csv
+oasis3_t1_sessions*.csv
+oasis3_part_*
+preds/
+embeddings*/
+runs/
+fairness/*.png
