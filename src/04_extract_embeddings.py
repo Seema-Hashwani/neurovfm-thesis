@@ -70,10 +70,24 @@ print("background mask:", {"p10": "10th percentile (released NeuroVFM code)",
 log_path = out / "log.csv"
 log = pd.read_csv(log_path).to_dict("records") if log_path.exists() else []
 
+# A scan that kills the whole process (e.g. "Floating point exception", a C-level crash that
+# try/except cannot catch) would crash every re-run. We note each scan before starting it;
+# if a previous run died on it (noted, but no token file), it is skipped and logged.
+started_path = out / "started.txt"
+started = set(started_path.read_text().split()) if started_path.exists() else set()
+crashed = {i for i in started if not (out / "tokens" / f"{i}.pt").exists()}
+logged = {r["image_id"] for r in log}
+for i in sorted(crashed - logged):
+    print(f"skipping {i}: it crashed a previous run")
+    log.append({"image_id": i, "n_tokens": 0, "seconds": 0, "error": "hard crash in previous run (skipped)"})
+pd.DataFrame(log).to_csv(log_path, index=False)
+
 for row in tqdm(df.itertuples(), total=len(df)):
     tok_path = out / "tokens" / f"{row.image_id}.pt"
-    if tok_path.exists():
+    if tok_path.exists() or row.image_id in crashed:
         continue
+    with open(started_path, "a") as f:
+        f.write(f"{row.image_id}\n")
     t0 = time.time()
     try:
         batch = preproc.load_study([row.scan_path], modality="mri")  # list = one volume, even for a DICOM folder

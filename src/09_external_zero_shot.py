@@ -49,11 +49,48 @@ a = ap.parse_args()
 if a.cmd == "manifest" and a.cohort == "oasis3":
     root = Path(a.data_dir).expanduser()
     t = pd.read_csv(Path(a.sessions).expanduser())
-    found = {}
+    # Pick one T1w per session. Prefer (1) full head coverage (>= 150 mm on every axis, read
+    # from the header only), (2) a single-echo file over one echo of a multi-echo scan,
+    # (3) the lowest run number. Partial-coverage scans can crash the encoder.
+    import gzip, struct
+
+    def coverage_mm(p):
+        """Smallest field of view (mm) over the 3 axes, from the NIfTI-1 header (no extra packages)."""
+        try:
+            opener = gzip.open if str(p).endswith(".gz") else open
+            with opener(p, "rb") as f:
+                h = f.read(348)
+            end = "<" if struct.unpack("<i", h[:4])[0] == 348 else ">"
+            dim = struct.unpack(end + "8h", h[40:56])
+            pix = struct.unpack(end + "8f", h[76:108])
+            return float(min(dim[k] * abs(pix[k]) for k in (1, 2, 3)))
+        except Exception:
+            return np.nan            # unreadable header: don't drop it on this basis
+
+    found, partial = {}, []
     for sess in t.session:
         hits = sorted((root / sess).glob("*/*T1w*.nii*"))
-        if hits:
-            found[sess] = str(hits[0].resolve())     # first T1w run of the session
+        if not hits:
+            continue
+        cov = {h: coverage_mm(h) for h in hits}
+        rank = lambda h: (not (cov[h] >= 150 or np.isnan(cov[h])), "echo-" in h.name, h.name)
+        best = sorted(hits, key=rank)[0]
+        if cov[best] < 150:
+            partial.append(sess)
+        found[sess] = str(best.resolve())
+    if partial:
+        print(f"{len(partial)} sessions have only partial-coverage T1w scans (< 150 mm); dropped: "
+              f"{', '.join(partial[:5])}{' ...' if len(partial) > 5 else ''}")
+        for s in partial:
+            found.pop(s)
+    # if a previous manifest exists, list sessions whose chosen scan changed (re-embed those)
+    old = Path(a.out)
+    if old.exists():
+        prev = pd.read_csv(old).set_index("image_id").scan_path.to_dict()
+        changed = [s for s, p in found.items() if s in prev and prev[s] != p]
+        Path("oasis3_changed_sessions.txt").write_text("\n".join(changed) + ("\n" if changed else ""))
+        print(f"{len(changed)} sessions now use a different T1w file than in the old manifest "
+              f"(listed in oasis3_changed_sessions.txt)")
     t = t[t.session.isin(found)].copy()
     t["scan_path"] = t.session.map(found)
     t["image_id"] = t.session
