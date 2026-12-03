@@ -1,6 +1,8 @@
 """Contribution 2 (part 2): zero-shot transfer of the ADNI-trained heads to an external cohort.
 
-Step A - build a manifest for OASIS-1 (OASIS-3 support will be added once its layout is known):
+Step A - build a manifest (OASIS-1 from its CSV; OASIS-3 from 00c's selected-sessions table):
+    python 09_external_zero_shot.py manifest --cohort oasis3 --data_dir ~/thesis/data/oasis3 \
+        --sessions oasis3_selected_sessions.csv --out manifest_oasis3.csv
     python 09_external_zero_shot.py manifest --cohort oasis1 \
         --data_dir ~/thesis/data/oasis1 --clinical ~/thesis/data/oasis1/oasis_cross-sectional.csv \
         --out manifest_oasis1.csv
@@ -27,9 +29,10 @@ import pandas as pd
 ap = argparse.ArgumentParser()
 sub = ap.add_subparsers(dest="cmd", required=True)
 mp = sub.add_parser("manifest")
-mp.add_argument("--cohort", choices=["oasis1"], default="oasis1")
+mp.add_argument("--cohort", choices=["oasis1", "oasis3"], default="oasis1")
 mp.add_argument("--data_dir", required=True)
-mp.add_argument("--clinical", required=True)
+mp.add_argument("--clinical", default=None, help="OASIS-1: oasis_cross-sectional.csv")
+mp.add_argument("--sessions", default=None, help="OASIS-3: oasis3_selected_sessions.csv from 00c")
 mp.add_argument("--run", default="mpr-1", help="which raw T1 run to use per session")
 mp.add_argument("--min_age", type=float, default=60)
 mp.add_argument("--out", default="manifest_oasis1.csv")
@@ -43,7 +46,32 @@ pp.add_argument("--n_boot", type=int, default=2000)
 a = ap.parse_args()
 
 # ===================================================================== manifest
+if a.cmd == "manifest" and a.cohort == "oasis3":
+    root = Path(a.data_dir).expanduser()
+    t = pd.read_csv(Path(a.sessions).expanduser())
+    found = {}
+    for sess in t.session:
+        hits = sorted((root / sess).glob("*/*T1w*.nii*"))
+        if hits:
+            found[sess] = str(hits[0].resolve())     # first T1w run of the session
+    t = t[t.session.isin(found)].copy()
+    t["scan_path"] = t.session.map(found)
+    t["image_id"] = t.session
+    t = t[(t.age.isna() | (t.age >= a.min_age)) & (t.label >= 0)]
+    for c in ("sex", "educ", "apoe"):
+        if c not in t:
+            t[c] = np.nan
+    keep = ["subject_id", "image_id", "scan_path", "label", "cdr", "age", "sex", "educ", "apoe", "gap_days",
+            "manufacturer", "field_strength"]
+    t[[c for c in keep if c in t]].to_csv(a.out, index=False)
+    print(f"OASIS-3: {len(found)} selected sessions have a T1w scan on disk; kept {len(t)} (age >= {a.min_age:g})")
+    print("CDR counts:", t.cdr.value_counts().sort_index().to_dict())
+    print("labels (0=CN CDR 0, 1=CDR 0.5, 2=CDR>=1):", t.label.value_counts().sort_index().to_dict())
+    print(f"wrote {a.out}")
+    raise SystemExit
+
 if a.cmd == "manifest":
+    assert a.clinical, "OASIS-1 needs --clinical"
     root = Path(a.data_dir).expanduser()
     scans = {}
     for p in sorted(root.rglob(f"*_{a.run}_anon.img")) + sorted(root.rglob(f"*_{a.run}_anon.nii*")):
@@ -128,7 +156,8 @@ def load_model(path):
     delta = np.asarray(obj.get("delta") or np.zeros(K - 1)) if (ordinal and isinstance(obj, dict)) else None
     if ordinal and not (isinstance(obj, dict) and obj.get("delta") is not None):
         print(f"  note: {Path(path).name} has no saved cut-offs; using 0 (re-run 06b to save them)")
-    return model.to(dev).eval(), ordinal, K, delta
+    agen = obj.get("age_norm") if isinstance(obj, dict) else None
+    return model.to(dev).eval(), ordinal, K, delta, agen
 
 
 m = pd.read_csv(a.manifest)
@@ -141,13 +170,19 @@ assert paths, f"no models match {a.models}"
 print(f"{len(m)} external subjects, {len(paths)} ADNI fold models, on {dev}")
 
 xs = [torch.load(Path(a.tokens) / f"{i}.pt", weights_only=True).float() for i in m.image_id]
+ages = m["age"].astype(float).tolist() if "age" in m else [np.nan] * len(m)
 all_p, all_c = [], []
 with torch.no_grad():
     for path in paths:
-        model, ordinal, K, delta = load_model(path)
+        model, ordinal, K, delta, agen = load_model(path)
+        if agen is not None:   # same age-normative shift as in training (fitted on ADNI CN subjects)
+            B, a0 = torch.tensor(agen["B"]), float(agen["a0"])
+            shifts = [B * (a - a0) if np.isfinite(a) else 0.0 for a in ages]
+        else:
+            shifts = [0.0] * len(xs)
         ps, cs = [], []
         for k in range(0, len(xs), 16):
-            chunk = xs[k:k + 16]
+            chunk = [x - sh for x, sh in zip(xs[k:k + 16], shifts[k:k + 16])]
             lengths = torch.tensor([len(x) for x in chunk])
             x = pad_sequence(chunk, batch_first=True).to(dev)
             mask = (torch.arange(x.shape[1])[None] < lengths[:, None]).to(dev)

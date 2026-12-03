@@ -48,10 +48,14 @@ d["age_group"] = pd.cut(d.age, [0, 70, 80, 200], right=False, labels=["<70", "70
 d["apoe4"] = np.where(d.apoe.isna(), "unknown",
                       np.where(d.apoe.astype(str).str.contains("4"), "APOE4 carrier", "non-carrier"))
 d["educ_group"] = pd.cut(d.educ, [0, 12.5, 16.5, 40], labels=["<=12 y", "13-16 y", ">16 y"]).astype(str)
-series = d.scan_path.map(lambda p: Path(p).parts[-4])
-d["scanner_group"] = np.select(
-    [series.str.contains("B1_Correction"), series.str.contains("GradWarp")],
-    ["GradWarp+B1", "GradWarp, no B1"], default="no GradWarp")
+if "manufacturer" in d.columns and d.manufacturer.notna().any():
+    fs = pd.to_numeric(d.get("field_strength"), errors="coerce").round(1) if "field_strength" in d else np.nan
+    d["scanner_group"] = d.manufacturer.astype(str).str.split().str[0].str.upper() + " " + pd.Series(fs, index=d.index).astype(str) + "T"
+else:
+    series = d.scan_path.map(lambda p: Path(p).parts[-4])
+    d["scanner_group"] = np.select(
+        [series.str.contains("B1_Correction"), series.str.contains("GradWarp")],
+        ["GradWarp+B1", "GradWarp, no B1"], default="no GradWarp")
 attrs = ["sex_group", "age_group", "apoe4", "educ_group", "scanner_group"]
 
 
