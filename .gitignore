@@ -15,3 +15,8 @@ preds/
 embeddings*/
 runs/
 fairness/*.png
+
+# never commit: working folder with data, preds, cookies, third-party code
+code/
+flash_build.log
+*.cookies*

@@ -51,6 +51,9 @@ ap.add_argument("--min_epochs", type=int, default=10)
 ap.add_argument("--smooth", type=int, default=5)
 ap.add_argument("--patience", type=int, default=20)
 ap.add_argument("--sweep", action="store_true")
+ap.add_argument("--age_norm", action="store_true",
+                help="age-normative correction: per fold, fit how healthy (CN) training subjects' mean "
+                     "embedding changes with age, and remove that age trend from every token")
 ap.add_argument("--extra_train", default=None,
                 help="visit-level manifest (02c); follow-up scans of TRAINING subjects are added to "
                      "training only. Validation and test stay one baseline scan per subject.")
@@ -139,13 +142,43 @@ if args.extra_train:
     print(f"extra training scans available (follow-up visits): {len(extra)}")
 ids = list(df.image_id) + ([] if extra is None else list(extra.image_id))
 cache = {i: torch.load(Path(args.tokens) / f"{i}.pt", weights_only=True).half() for i in ids}
-name = f"abmil2_{args.task}{'_ord' if args.ordinal else ''}{'_allvisits' if args.extra_train else ''}{args.tag}"
+name = (f"abmil2_{args.task}{'_ord' if args.ordinal else ''}{'_allvisits' if args.extra_train else ''}"
+        f"{'_agenorm' if args.age_norm else ''}{args.tag}")
+
+# ---------- age per scan (needed for --age_norm)
+age_of = dict(zip(df.image_id, df.age.astype(float))) if "age" in df else {}
+if extra is not None and args.age_norm:   # follow-up age = baseline age + months since screening
+    base_age = dict(zip(df.subject_id, df.age.astype(float)))
+    vis = extra["visit"].astype(str) if "visit" in extra else pd.Series("sc", index=extra.index)
+    months = vis.str.extract(r"m(\d+)", expand=False).astype(float).fillna(0.0)
+    for i, sid, mo in zip(extra.image_id, extra.subject_id, months):
+        age_of[i] = base_age.get(sid, np.nan) + mo / 12
+pooled = {i: v.float().mean(0) for i, v in cache.items()} if args.age_norm else {}
+AGE = {"B": None, "a0": 0.0}   # current fold's age trend (set in run_cv)
+
+
+def fit_age_trend(train_part):
+    """Least-squares slope of each embedding dimension on age, healthy (label 0) training subjects only."""
+    cn = train_part[train_part.label == 0]
+    a = np.array([age_of.get(i, np.nan) for i in cn.image_id])
+    ok = np.isfinite(a)
+    Z = torch.stack([pooled[i] for i in cn.image_id[ok]]).numpy()
+    a = a[ok]; a0 = float(a.mean())
+    B = ((a - a0)[:, None] * (Z - Z.mean(0))).sum(0) / ((a - a0) ** 2).sum()
+    return torch.tensor(B, dtype=torch.float32), a0
+
+
+def age_shift(i):
+    a = age_of.get(i, np.nan)
+    if AGE["B"] is None or not np.isfinite(a):
+        return 0.0
+    return AGE["B"] * (a - AGE["a0"])
 print(f"{name}: {len(cache)} scans, {K} classes, on {dev}")
 Path("preds").mkdir(exist_ok=True); Path("runs").mkdir(exist_ok=True)
 
 
 def make_batch(items):
-    xs = [cache[i].float() for i, _ in items]
+    xs = [cache[i].float() - age_shift(i) for i, _ in items]
     lengths = torch.tensor([len(x) for x in xs])
     x = pad_sequence(xs, batch_first=True)
     mask = torch.arange(x.shape[1])[None] < lengths[:, None]
@@ -180,6 +213,8 @@ def run_cv(seed, lr, dropout, save):
             ex = extra[extra.subject_id.isin(part["train"].subject_id)]
             items["train"] = items["train"] + list(zip(ex.image_id, ex.label))
             assert not set(ex.subject_id) & (set(part["val"].subject_id) | set(part["test"].subject_id))
+        if args.age_norm:
+            AGE["B"], AGE["a0"] = fit_age_trend(part["train"])
         counts = np.bincount([l for _, l in items["train"]], minlength=K)
         class_w = torch.tensor(counts.sum() / (K * np.maximum(counts, 1)), dtype=torch.float32, device=dev)
 
@@ -225,7 +260,8 @@ def run_cv(seed, lr, dropout, save):
         test_scores.append(balanced_accuracy_score(part["test"].label, tpred))
         torch.save({"state": best_state, "ordinal": args.ordinal, "K": K,
                     "delta": None if delta is None else np.asarray(delta, dtype=float).tolist(),
-                    "hidden": args.hidden, "dropout": dropout},
+                    "hidden": args.hidden, "dropout": dropout,
+                    "age_norm": None if AGE["B"] is None else {"B": AGE["B"].tolist(), "a0": AGE["a0"]}},
                    f"runs/{name}_seed{seed}_fold{fold}.pt")
         torch.save(dict(zip(part["test"].image_id, attns)), f"runs/attn2_{name[7:]}_seed{seed}_fold{fold}.pt")
         for j, (sid, y) in enumerate(zip(part["test"].subject_id, part["test"].label)):
