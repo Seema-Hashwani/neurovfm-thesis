@@ -51,6 +51,9 @@ ap.add_argument("--min_epochs", type=int, default=10)
 ap.add_argument("--smooth", type=int, default=5)
 ap.add_argument("--patience", type=int, default=20)
 ap.add_argument("--sweep", action="store_true")
+ap.add_argument("--extra_train", default=None,
+                help="visit-level manifest (02c); follow-up scans of TRAINING subjects are added to "
+                     "training only. Validation and test stay one baseline scan per subject.")
 args = ap.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -125,8 +128,18 @@ if args.task == "cn_ad":
     df["label"] = (df.label == 2).astype(int)
 K = int(df.label.nunique())
 splits = pd.read_csv(args.splits)
-cache = {i: torch.load(Path(args.tokens) / f"{i}.pt", weights_only=True).half() for i in df.image_id}
-name = f"abmil2_{args.task}{'_ord' if args.ordinal else ''}{args.tag}"
+extra = None
+if args.extra_train:
+    extra = pd.read_csv(args.extra_train)
+    extra = extra[~extra.image_id.isin(df.image_id)]                       # follow-up scans only
+    extra = extra[[(Path(args.tokens) / f"{i}.pt").exists() for i in extra.image_id]]
+    if args.task == "cn_ad":
+        extra = extra[extra.label.isin([0, 2])].copy()
+        extra["label"] = (extra.label == 2).astype(int)
+    print(f"extra training scans available (follow-up visits): {len(extra)}")
+ids = list(df.image_id) + ([] if extra is None else list(extra.image_id))
+cache = {i: torch.load(Path(args.tokens) / f"{i}.pt", weights_only=True).half() for i in ids}
+name = f"abmil2_{args.task}{'_ord' if args.ordinal else ''}{'_allvisits' if args.extra_train else ''}{args.tag}"
 print(f"{name}: {len(cache)} scans, {K} classes, on {dev}")
 Path("preds").mkdir(exist_ok=True); Path("runs").mkdir(exist_ok=True)
 
@@ -163,7 +176,11 @@ def run_cv(seed, lr, dropout, save):
         s = splits[splits.fold == fold]
         part = {r: df[df.subject_id.isin(s[s.role == r].subject_id)] for r in ("train", "val", "test")}
         items = {r: list(zip(p.image_id, p.label)) for r, p in part.items()}
-        counts = np.bincount(part["train"].label, minlength=K)
+        if extra is not None:   # add follow-up scans of this fold's TRAINING subjects only
+            ex = extra[extra.subject_id.isin(part["train"].subject_id)]
+            items["train"] = items["train"] + list(zip(ex.image_id, ex.label))
+            assert not set(ex.subject_id) & (set(part["val"].subject_id) | set(part["test"].subject_id))
+        counts = np.bincount([l for _, l in items["train"]], minlength=K)
         class_w = torch.tensor(counts.sum() / (K * np.maximum(counts, 1)), dtype=torch.float32, device=dev)
 
         model = GatedABMIL(768, args.hidden, K, dropout, args.ordinal).to(dev)

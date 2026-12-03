@@ -23,6 +23,8 @@ ap.add_argument("--zip", required=True)
 ap.add_argument("--collection_csv", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--list_only", action="store_true")
+ap.add_argument("--all_visits", action="store_true",
+                help="extract EVERY scan in the CSV (all visits), not just one baseline scan per subject")
 a = ap.parse_args()
 
 # ---- 1. which image IDs do we want? one per subject, earliest visit ----
@@ -46,8 +48,9 @@ def rank(v):
 col["_r"] = col[c_vis].map(rank) if c_vis else 0
 col["_n"] = col[c_id].astype(str).str.lstrip("I").astype(int)
 first = col.sort_values(["_r", "_n"]).drop_duplicates(c_sub)
-want = set(first._n.astype(str))
-print(f"CSV: {len(col)} scans, {col[c_sub].nunique()} subjects -> want {len(want)} baseline scans")
+want = set(col._n.astype(str)) if a.all_visits else set(first._n.astype(str))
+print(f"CSV: {len(col)} scans, {col[c_sub].nunique()} subjects -> want {len(want)} "
+      f"{'scans (all visits)' if a.all_visits else 'baseline scans'}")
 if c_vis:
     print("visits chosen:", first[c_vis].value_counts().to_dict())
 
